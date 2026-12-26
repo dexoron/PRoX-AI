@@ -1,3 +1,3 @@
-from tools import wiki
+from tools import calc, wiki
 
-__all__ = ["wiki"]
+__all__ = ["calc", "wiki"]

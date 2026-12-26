@@ -58,9 +58,42 @@ Useful flags:
 - `--cpu` - force CPU inference
 - `--temperature 0.3` - sampling temperature (defaults: `0.3` chat, `0.15` wiki)
 - `--wiki` / `--no-wiki` - toggle Wikipedia search (auto-detected from checkpoint)
+- `--calc` / `--no-calc` - enable/disable experimental automatic calculator calls (off by default)
 - `--complete` - raw completion mode (auto-enabled for pretrain checkpoints)
 
-Inside interactive chat: `/wiki QUERY`, `/reset`, `/exit`.
+Inside interactive chat: `/wiki QUERY` (when enabled), `/calc EXPRESSION`, `/reset`, `/exit`.
+
+### Calculator
+
+The manual command works in chat mode with any checkpoint, without enabling automatic tool calls:
+
+```text
+> /calc (12 + 8) * 3
+(12 + 8) * 3 = 60
+```
+
+The calculator supports numeric literals, parentheses, `+`, `-`, `*`, `/`,
+`//`, `%`, and `**`, with limits on expression size, depth, exponent, and magnitude.
+It does not evaluate arbitrary Python code.
+
+To let the model request calculations automatically:
+
+```bash
+python3 src/chat.py --ckpt path/to/final.pt --tokenizer path/to/tokenizer.json --calc
+```
+
+The model can emit `<calc>expression</calc>`; chat evaluates it and returns a
+`<calc_result>` message to the model. Wikipedia and calculator calls share the
+`--max-tool-calls` limit. A custom `--system` replaces the default tool prompt.
+Existing checkpoints have not been trained on this calculator protocol, so
+automatic calls and the model's final answer are experimental. The manual
+command always prints the actual calculator result directly.
+
+Run the calculator and chat-tool tests (no checkpoint or GPU required):
+
+```bash
+python3 -m unittest discover -s tests
+```
 
 ## Training from scratch
 

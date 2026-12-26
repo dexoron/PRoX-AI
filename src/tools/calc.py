@@ -33,24 +33,24 @@ OPERATORS = {
 }
 
 
+CALC_INSTRUCTIONS = (
+    "When you need to perform a calculation, "
+    "output exactly <calc>expression</calc> and nothing else. "
+    "After the user provides a <calc_result>, "
+    "use it to give a clear answer in English. "
+    "Do not invent results if a calculation fails."
+)
+
+
 def calc_system(model_name: str = BOT_NAME) -> str:
-    return (
-        f"You are {model_name}, an AI assistant "
-        "with access to a calculator. "
-        "When you need to perform a calculation, "
-        "output exactly <calc>expression</calc> "
-        "and nothing else. "
-        "After the user provides a <calc_result>, "
-        "use it to give a clear answer in English. "
-        "Do not invent results if a calculation fails."
-    )
+    return f"You are {model_name}, an AI assistant with access to a calculator. " + CALC_INSTRUCTIONS
 
 
 def calc_call(query: str) -> str:
     return f"{CALC_CALL_OPEN}{query}{CALC_CALL_CLOSE}"
 
 
-def format_calc_result(expression: str, value: float) -> str:
+def format_calc_result(expression: str, value: int | float) -> str:
     return f"{CALC_RESULT_OPEN}\n{expression} = {value}\n{CALC_RESULT_CLOSE}"
 
 
