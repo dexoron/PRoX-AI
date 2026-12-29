@@ -9,15 +9,18 @@ BOT_NAME = "PRoX-AI"
 CREATOR = "PRoX"
 
 MODEL_ALIASES = {
+    "16m": "calcite",
     "150m": "fluorite",
     "300m": "quartz",
 }
 MODEL_NAMES = {
+    "calcite": "PRoX-AI Calcite",
     "fluorite": "PRoX-AI Fluorite",
     "quartz": "PRoX-AI Quartz",
 }
 MODEL_CHOICES = sorted(set(MODEL_NAMES) | set(MODEL_ALIASES))
 MODEL_SEQ_LEN = {
+    "calcite": 512,
     "fluorite": 1024,
     "quartz": 2048,
 }
@@ -41,6 +44,8 @@ def resolve_model(name):
 
 
 def infer_model_name(cfg):
+    if cfg.dim == 256 and cfg.n_layers == 8:
+        return MODEL_NAMES["calcite"]
     if cfg.dim == 768 and cfg.n_layers == 20:
         return MODEL_NAMES["fluorite"]
     if cfg.dim == 1024 and cfg.n_layers == 24:

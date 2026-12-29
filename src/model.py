@@ -27,8 +27,22 @@ class Config:
 PRESETS = {
     "fluorite": {},
     "quartz": {
-        "dim": 1024, "n_layers": 24, "n_heads": 16, "n_kv_heads": 4, "hidden_dim": 2816,
-        "max_seq_len": 2048, "rope_theta": 50000.0,
+        "dim": 1024,
+        "n_layers": 24,
+        "n_heads": 16,
+        "n_kv_heads": 4,
+        "hidden_dim": 2816,
+        "max_seq_len": 2048,
+        "rope_theta": 50000.0,
+    },
+    "calcite": {
+        "dim": 256,
+        "n_layers": 8,
+        "n_heads": 4,
+        "n_kv_heads": 2,
+        "hidden_dim": 1024,
+        "max_seq_len": 512,
+        "rope_theta": 10000.0,
     },
 }
 
@@ -77,14 +91,19 @@ class Attention(nn.Module):
         k = apply_rope(k, cos, sin)
         has_cache = cache is not None and cache[0] is not None
         if has_cache and T > 1:
-            raise ValueError("multi-token prefill with a non-empty KV cache is not supported")
+            raise ValueError(
+                "multi-token prefill with a non-empty KV cache is not supported"
+            )
         if cache is not None:
             if has_cache:
                 k = torch.cat([cache[0], k], dim=2)
                 v = torch.cat([cache[1], v], dim=2)
             cache[0], cache[1] = k, v
         y = F.scaled_dot_product_attention(
-            q, k, v, is_causal=T > 1,
+            q,
+            k,
+            v,
+            is_causal=T > 1,
             dropout_p=self.dropout if self.training else 0.0,
             enable_gqa=self.enable_gqa,
         )
@@ -143,8 +162,8 @@ class PRoXAI(nn.Module):
     def _encode_hidden(self, idx, targets=None, cache=None, start_pos=0):
         T = idx.size(1)
         x = self.tok_emb(idx)
-        cos = self.rope_cos[start_pos:start_pos + T]
-        sin = self.rope_sin[start_pos:start_pos + T]
+        cos = self.rope_cos[start_pos : start_pos + T]
+        sin = self.rope_sin[start_pos : start_pos + T]
         for i, layer in enumerate(self.layers):
             if self.grad_checkpoint and self.training and targets is not None:
                 x = checkpoint(layer, x, cos, sin, None, use_reentrant=False)
@@ -153,17 +172,21 @@ class PRoXAI(nn.Module):
         return self.norm(x)
 
     def _chunk_ce(self, xc, tc):
-        return F.cross_entropy(self.lm_head(xc).float(), tc, ignore_index=-100, reduction="sum")
+        return F.cross_entropy(
+            self.lm_head(xc).float(), tc, ignore_index=-100, reduction="sum"
+        )
 
     def _loss_sum_chunked(self, x_flat, t_flat, chunk_size):
         if x_flat.size(0) <= chunk_size:
             return self._chunk_ce(x_flat, t_flat)
         loss_sum = x_flat.new_zeros((), dtype=torch.float32)
         for s in range(0, x_flat.size(0), chunk_size):
-            xc = x_flat[s:s + chunk_size]
-            tc = t_flat[s:s + chunk_size]
+            xc = x_flat[s : s + chunk_size]
+            tc = t_flat[s : s + chunk_size]
             if self.grad_checkpoint and self.training:
-                loss_sum = loss_sum + checkpoint(self._chunk_ce, xc, tc, use_reentrant=False)
+                loss_sum = loss_sum + checkpoint(
+                    self._chunk_ce, xc, tc, use_reentrant=False
+                )
             else:
                 loss_sum = loss_sum + self._chunk_ce(xc, tc)
         return loss_sum
@@ -191,13 +214,23 @@ class PRoXAI(nn.Module):
             {"params": decay, "weight_decay": weight_decay},
             {"params": no_decay, "weight_decay": 0.0},
         ]
-        return torch.optim.AdamW(groups, lr=lr, betas=betas, fused=device_type == "cuda")
+        return torch.optim.AdamW(
+            groups, lr=lr, betas=betas, fused=device_type == "cuda"
+        )
 
     @torch.no_grad()
-    def stream(self, prompt_ids, max_new_tokens=256, temperature=0.7, top_k=50, top_p=0.9,
-               repetition_penalty=1.1, stop_ids=()):
+    def stream(
+        self,
+        prompt_ids,
+        max_new_tokens=256,
+        temperature=0.7,
+        top_k=50,
+        top_p=0.9,
+        repetition_penalty=1.1,
+        stop_ids=(),
+    ):
         device = self.tok_emb.weight.device
-        prompt_ids = prompt_ids[-(self.cfg.max_seq_len - 1):]
+        prompt_ids = prompt_ids[-(self.cfg.max_seq_len - 1) :]
         room = self.cfg.max_seq_len - len(prompt_ids)
         cache = [[None, None] for _ in range(self.cfg.n_layers)]
         idx = torch.tensor([prompt_ids], dtype=torch.long, device=device)
@@ -210,7 +243,9 @@ class PRoXAI(nn.Module):
             if repetition_penalty != 1.0 and generated:
                 seen = torch.tensor(sorted(set(generated)), device=device)
                 vals = logits[seen]
-                logits[seen] = torch.where(vals > 0, vals / repetition_penalty, vals * repetition_penalty)
+                logits[seen] = torch.where(
+                    vals > 0, vals / repetition_penalty, vals * repetition_penalty
+                )
             if temperature <= 0:
                 next_id = int(torch.argmax(logits))
             else:
@@ -223,7 +258,9 @@ class PRoXAI(nn.Module):
                     sorted_probs, sorted_idx = torch.sort(probs, descending=True)
                     cum = torch.cumsum(sorted_probs, dim=-1)
                     sorted_probs[(cum - sorted_probs) > top_p] = 0.0
-                    probs = torch.zeros_like(probs).scatter_(0, sorted_idx, sorted_probs)
+                    probs = torch.zeros_like(probs).scatter_(
+                        0, sorted_idx, sorted_probs
+                    )
                 next_id = int(torch.multinomial(probs / probs.sum(), 1))
             if next_id in stop_ids:
                 break
