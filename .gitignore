@@ -10,5 +10,8 @@ __pycache__/
 *.tmp
 *.pyc
 *.pyo
+*.zip
+*.txt
 *.egg-info/
 .DS_Store
+pytorch/*

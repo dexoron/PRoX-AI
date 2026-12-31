@@ -1,0 +1,194 @@
+[
+  {
+    "task_id": "FerrumEasy/00",
+    "entry_point": "subtract",
+    "prompt": "def subtract(a: int, b: int):\n",
+    "canonical_solution": "    return a-b\n",
+    "test": "def check(candidate):\n    assert candidate(*(2, 3)) == -1\n    assert candidate(*(-5, 3)) == -8\n    assert candidate(*(0, 0)) == 0\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/01",
+    "entry_point": "multiply",
+    "prompt": "def multiply(a: int, b: int):\n",
+    "canonical_solution": "    return a*b\n",
+    "test": "def check(candidate):\n    assert candidate(*(2, 3)) == 6\n    assert candidate(*(-5, 3)) == -15\n    assert candidate(*(0, 0)) == 0\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/02",
+    "entry_point": "is_odd",
+    "prompt": "def is_odd(n: int):\n",
+    "canonical_solution": "    return n%2!=0\n",
+    "test": "def check(candidate):\n    assert candidate(*(-5,)) == True\n    assert candidate(*(-4,)) == False\n    assert candidate(*(-3,)) == True\n    assert candidate(*(-2,)) == False\n    assert candidate(*(-1,)) == True\n    assert candidate(*(0,)) == False\n    assert candidate(*(1,)) == True\n    assert candidate(*(2,)) == False\n    assert candidate(*(3,)) == True\n    assert candidate(*(4,)) == False\n    assert candidate(*(5,)) == True\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/03",
+    "entry_point": "cube",
+    "prompt": "def cube(n: int):\n",
+    "canonical_solution": "    return n**3\n",
+    "test": "def check(candidate):\n    assert candidate(*(-5,)) == -125\n    assert candidate(*(-4,)) == -64\n    assert candidate(*(-3,)) == -27\n    assert candidate(*(-2,)) == -8\n    assert candidate(*(-1,)) == -1\n    assert candidate(*(0,)) == 0\n    assert candidate(*(1,)) == 1\n    assert candidate(*(2,)) == 8\n    assert candidate(*(3,)) == 27\n    assert candidate(*(4,)) == 64\n    assert candidate(*(5,)) == 125\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/04",
+    "entry_point": "absolute",
+    "prompt": "def absolute(n: int):\n",
+    "canonical_solution": "    return abs(n)\n",
+    "test": "def check(candidate):\n    assert candidate(*(-3,)) == 3\n    assert candidate(*(0,)) == 0\n    assert candidate(*(5,)) == 5\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/05",
+    "entry_point": "maximum",
+    "prompt": "def maximum(a: int, b: int):\n",
+    "canonical_solution": "    return max(a,b)\n",
+    "test": "def check(candidate):\n    assert candidate(*(1, 2)) == 2\n    assert candidate(*(2, 1)) == 2\n    assert candidate(*(-1, -2)) == -1\n    assert candidate(*(0, 0)) == 0\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/06",
+    "entry_point": "minimum",
+    "prompt": "def minimum(a: int, b: int):\n",
+    "canonical_solution": "    return min(a,b)\n",
+    "test": "def check(candidate):\n    assert candidate(*(1, 2)) == 1\n    assert candidate(*(2, 1)) == 1\n    assert candidate(*(-1, -2)) == -2\n    assert candidate(*(0, 0)) == 0\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/07",
+    "entry_point": "is_positive",
+    "prompt": "def is_positive(n: int):\n",
+    "canonical_solution": "    return n>0\n",
+    "test": "def check(candidate):\n    assert candidate(*(-1,)) == False\n    assert candidate(*(0,)) == False\n    assert candidate(*(1,)) == True\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/08",
+    "entry_point": "is_negative",
+    "prompt": "def is_negative(n: int):\n",
+    "canonical_solution": "    return n<0\n",
+    "test": "def check(candidate):\n    assert candidate(*(-1,)) == True\n    assert candidate(*(0,)) == False\n    assert candidate(*(1,)) == False\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/09",
+    "entry_point": "string_length",
+    "prompt": "def string_length(s: str):\n",
+    "canonical_solution": "    return len(s)\n",
+    "test": "def check(candidate):\n    assert candidate(*('',)) == 0\n    assert candidate(*('abc',)) == 3\n    assert candidate(*('a b',)) == 3\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/10",
+    "entry_point": "uppercase",
+    "prompt": "def uppercase(s: str):\n",
+    "canonical_solution": "    return s.upper()\n",
+    "test": "def check(candidate):\n    assert candidate(*('',)) == ''\n    assert candidate(*('aBc',)) == 'ABC'\n    assert candidate(*('abc 12',)) == 'ABC 12'\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/11",
+    "entry_point": "lowercase",
+    "prompt": "def lowercase(s: str):\n",
+    "canonical_solution": "    return s.lower()\n",
+    "test": "def check(candidate):\n    assert candidate(*('',)) == ''\n    assert candidate(*('aBc',)) == 'abc'\n    assert candidate(*('ABC 12',)) == 'abc 12'\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/12",
+    "entry_point": "is_palindrome",
+    "prompt": "def is_palindrome(s: str):\n",
+    "canonical_solution": "    return s==s[::-1]\n",
+    "test": "def check(candidate):\n    assert candidate(*('',)) == True\n    assert candidate(*('abc',)) == False\n    assert candidate(*('aba',)) == True\n    assert candidate(*('ab',)) == False\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/13",
+    "entry_point": "count_spaces",
+    "prompt": "def count_spaces(s: str):\n",
+    "canonical_solution": "    return s.count(\" \")\n",
+    "test": "def check(candidate):\n    assert candidate(*('',)) == 0\n    assert candidate(*('a b c',)) == 2\n    assert candidate(*('  ',)) == 2\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/14",
+    "entry_point": "sum_list",
+    "prompt": "def sum_list(xs: list[int]):\n",
+    "canonical_solution": "    return sum(xs)\n",
+    "test": "def check(candidate):\n    assert candidate(*([],)) == 0\n    assert candidate(*([1, 2, 3],)) == 6\n    assert candidate(*([-2, 1],)) == -1\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/15",
+    "entry_point": "product_list",
+    "prompt": "def product_list(xs: list[int]):\n",
+    "canonical_solution": "    return __import__(\"math\").prod(xs)\n",
+    "test": "def check(candidate):\n    assert candidate(*([],)) == 1\n    assert candidate(*([1, 2, 3],)) == 6\n    assert candidate(*([-2, 1],)) == -2\n    assert candidate(*([0, 2],)) == 0\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/16",
+    "entry_point": "reverse_list",
+    "prompt": "def reverse_list(xs: list[int]):\n",
+    "canonical_solution": "    return xs[::-1]\n",
+    "test": "def check(candidate):\n    assert candidate(*([],)) == []\n    assert candidate(*([1, 2, 3],)) == [3, 2, 1]\n    assert candidate(*([-2, 1],)) == [1, -2]\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/17",
+    "entry_point": "count_even",
+    "prompt": "def count_even(xs: list[int]):\n",
+    "canonical_solution": "    return sum(x%2==0 for x in xs)\n",
+    "test": "def check(candidate):\n    assert candidate(*([],)) == 0\n    assert candidate(*([1, 2, 3],)) == 1\n    assert candidate(*([-2, 0, 1],)) == 2\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/18",
+    "entry_point": "double_list",
+    "prompt": "def double_list(xs: list[int]):\n",
+    "canonical_solution": "    return [x*2 for x in xs]\n",
+    "test": "def check(candidate):\n    assert candidate(*([],)) == []\n    assert candidate(*([1, 2, 3],)) == [2, 4, 6]\n    assert candidate(*([-2, 1],)) == [-4, 2]\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/19",
+    "entry_point": "square_list",
+    "prompt": "def square_list(xs: list[int]):\n",
+    "canonical_solution": "    return [x*x for x in xs]\n",
+    "test": "def check(candidate):\n    assert candidate(*([],)) == []\n    assert candidate(*([1, 2, 3],)) == [1, 4, 9]\n    assert candidate(*([-2, 1],)) == [4, 1]\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/20",
+    "entry_point": "filter_positive",
+    "prompt": "def filter_positive(xs: list[int]):\n",
+    "canonical_solution": "    return [x for x in xs if x>0]\n",
+    "test": "def check(candidate):\n    assert candidate(*([],)) == []\n    assert candidate(*([1, 2, 3],)) == [1, 2, 3]\n    assert candidate(*([-2, 0, 1],)) == [1]\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/21",
+    "entry_point": "count_vowels",
+    "prompt": "def count_vowels(s: str):\n",
+    "canonical_solution": "    return sum(c.lower() in \"aeiou\" for c in s)\n",
+    "test": "def check(candidate):\n    assert candidate(*('',)) == 0\n    assert candidate(*('abc',)) == 1\n    assert candidate(*('AEIOU',)) == 5\n    assert candidate(*('xyz',)) == 0\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/22",
+    "entry_point": "gcd",
+    "prompt": "def gcd(a: int, b: int):\n",
+    "canonical_solution": "    return __import__(\"math\").gcd(a,b)\n",
+    "test": "def check(candidate):\n    assert candidate(*(0, 0)) == 0\n    assert candidate(*(12, 8)) == 4\n    assert candidate(*(7, 13)) == 1\n    assert candidate(*(-6, 9)) == 3\n",
+    "source": "Original local tasks"
+  },
+  {
+    "task_id": "FerrumEasy/23",
+    "entry_point": "sum_digits",
+    "prompt": "def sum_digits(n: int):\n",
+    "canonical_solution": "    return sum(map(int,str(abs(n))))\n",
+    "test": "def check(candidate):\n    assert candidate(*(0,)) == 0\n    assert candidate(*(123,)) == 6\n    assert candidate(*(-99,)) == 18\n",
+    "source": "Original local tasks"
+  }
+]

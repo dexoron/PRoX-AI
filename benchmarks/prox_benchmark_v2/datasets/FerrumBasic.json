@@ -1,0 +1,50 @@
+[
+  {
+    "task_id": "FerrumBasic/00",
+    "entry_point": "add",
+    "prompt": "def add(a: int, b: int) -> int:\n",
+    "canonical_solution": "    return a + b\n",
+    "test": "def check(candidate):\n    assert candidate(*(0, 0)) == 0\n    assert candidate(*(2, 3)) == 5\n    assert candidate(*(-4, 7)) == 3\n    assert candidate(*(100, -100)) == 0\n",
+    "source": "Original local tasks; basic signatures from manual tests"
+  },
+  {
+    "task_id": "FerrumBasic/01",
+    "entry_point": "is_even",
+    "prompt": "def is_even(n: int) -> bool:\n",
+    "canonical_solution": "    return n % 2 == 0\n",
+    "test": "def check(candidate):\n    assert candidate(*(-10,)) == True\n    assert candidate(*(-9,)) == False\n    assert candidate(*(-8,)) == True\n    assert candidate(*(-7,)) == False\n    assert candidate(*(-6,)) == True\n    assert candidate(*(-5,)) == False\n    assert candidate(*(-4,)) == True\n    assert candidate(*(-3,)) == False\n    assert candidate(*(-2,)) == True\n    assert candidate(*(-1,)) == False\n    assert candidate(*(0,)) == True\n    assert candidate(*(1,)) == False\n    assert candidate(*(2,)) == True\n    assert candidate(*(3,)) == False\n    assert candidate(*(4,)) == True\n    assert candidate(*(5,)) == False\n    assert candidate(*(6,)) == True\n    assert candidate(*(7,)) == False\n    assert candidate(*(8,)) == True\n    assert candidate(*(9,)) == False\n    assert candidate(*(10,)) == True\n",
+    "source": "Original local tasks; basic signatures from manual tests"
+  },
+  {
+    "task_id": "FerrumBasic/02",
+    "entry_point": "square",
+    "prompt": "def square(n: int) -> int:\n",
+    "canonical_solution": "    return n * n\n",
+    "test": "def check(candidate):\n    assert candidate(*(-10,)) == 100\n    assert candidate(*(-9,)) == 81\n    assert candidate(*(-8,)) == 64\n    assert candidate(*(-7,)) == 49\n    assert candidate(*(-6,)) == 36\n    assert candidate(*(-5,)) == 25\n    assert candidate(*(-4,)) == 16\n    assert candidate(*(-3,)) == 9\n    assert candidate(*(-2,)) == 4\n    assert candidate(*(-1,)) == 1\n    assert candidate(*(0,)) == 0\n    assert candidate(*(1,)) == 1\n    assert candidate(*(2,)) == 4\n    assert candidate(*(3,)) == 9\n    assert candidate(*(4,)) == 16\n    assert candidate(*(5,)) == 25\n    assert candidate(*(6,)) == 36\n    assert candidate(*(7,)) == 49\n    assert candidate(*(8,)) == 64\n    assert candidate(*(9,)) == 81\n    assert candidate(*(10,)) == 100\n",
+    "source": "Original local tasks; basic signatures from manual tests"
+  },
+  {
+    "task_id": "FerrumBasic/03",
+    "entry_point": "reverse_string",
+    "prompt": "def reverse_string(s: str) -> str:\n",
+    "canonical_solution": "    return s[::-1]\n",
+    "test": "def check(candidate):\n    assert candidate(*('',)) == ''\n    assert candidate(*('abc',)) == 'cba'\n    assert candidate(*('a b',)) == 'b a'\n    assert candidate(*('абв',)) == 'вба'\n    assert candidate(*('abba',)) == 'abba'\n    assert candidate(*('123',)) == '321'\n",
+    "source": "Original local tasks; basic signatures from manual tests"
+  },
+  {
+    "task_id": "FerrumBasic/04",
+    "entry_point": "factorial",
+    "prompt": "def factorial(n: int) -> int:\n",
+    "canonical_solution": "    return __import__(\"math\").factorial(n)\n",
+    "test": "def check(candidate):\n    assert candidate(*(0,)) == 1\n    assert candidate(*(1,)) == 1\n    assert candidate(*(2,)) == 2\n    assert candidate(*(3,)) == 6\n    assert candidate(*(4,)) == 24\n    assert candidate(*(5,)) == 120\n    assert candidate(*(6,)) == 720\n    assert candidate(*(7,)) == 5040\n    assert candidate(*(8,)) == 40320\n    assert candidate(*(9,)) == 362880\n",
+    "source": "Original local tasks; basic signatures from manual tests"
+  },
+  {
+    "task_id": "FerrumBasic/05",
+    "entry_point": "fibonacci",
+    "prompt": "def fibonacci(n: int) -> int:\n",
+    "canonical_solution": "    return (lambda f: f(f,n))(lambda f,k: k if k<2 else f(f,k-1)+f(f,k-2))\n",
+    "test": "def check(candidate):\n    assert candidate(*(0,)) == 0\n    assert candidate(*(1,)) == 1\n    assert candidate(*(2,)) == 1\n    assert candidate(*(3,)) == 2\n    assert candidate(*(4,)) == 3\n    assert candidate(*(5,)) == 5\n    assert candidate(*(6,)) == 8\n    assert candidate(*(7,)) == 13\n    assert candidate(*(8,)) == 21\n    assert candidate(*(9,)) == 34\n    assert candidate(*(10,)) == 55\n    assert candidate(*(11,)) == 89\n",
+    "source": "Original local tasks; basic signatures from manual tests"
+  }
+]

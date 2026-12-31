@@ -1,11 +1,13 @@
 import argparse
 import contextlib
+import errno
 import json
 import math
 import os
 import queue
 import shutil
 import sys
+import tempfile
 import threading
 import time
 
@@ -18,6 +20,9 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from common import DATASETS_PATH, EOT, MODEL_CHOICES, default_pretrain_mix, load_datasets_config, load_tokenizer, resolve_model
 from model import PRESETS, Config, PRoXAI, rope_tables
+from training.kernels import MODES, BACKENDS, attention_backend, compile_model, configure
+from training.optimizers import MuonAdamW, set_lr
+from training.schedule import SequenceSchedule
 
 STAGE_DEFAULTS = {
     "pretrain": {"batch_tokens": 131072, "lr": 8e-4, "warmup": 500, "weight_decay": 0.1, "epochs": 1.0, "eval_every": 250},
@@ -27,8 +32,38 @@ STAGE_DEFAULTS = {
 }
 
 
+def add_training_options(p):
+    p.add_argument("--optimizer", choices=["adamw", "muon"], default="adamw")
+    p.add_argument("--muon-lr", type=float, default=0.02)
+    p.add_argument("--muon-momentum", type=float, default=0.95)
+    p.add_argument("--muon-weight-decay", type=float, default=0.1)
+    p.add_argument("--muon-ns-steps", type=int, default=5)
+    p.add_argument("--muon-adjust-lr", choices=["original", "match_rms_adamw"], default="original")
+    p.add_argument("--compile-mode", choices=MODES, default="default")
+    p.add_argument("--fullgraph", action="store_true")
+    p.add_argument("--loss-backend", choices=["chunked", "full", "liger", "cce"], default="chunked")
+    p.add_argument("--head-chunk", type=int, default=1024)
+    p.add_argument("--fused-blocks", action="store_true")
+    p.add_argument("--attention", choices=["auto", *BACKENDS], default="auto")
+    p.add_argument("--repeat-kv", action="store_true")
+    p.add_argument("--overlap", action="store_true", help="prefetch the next batch on a CUDA copy stream")
+    p.add_argument("--no-compile", action="store_true")
+
+
+def positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
+def snapshot_steps(value):
+    return frozenset(positive_int(item) for item in value.split(","))
+
+
 def get_args():
     p = argparse.ArgumentParser()
+    add_training_options(p)
     p.add_argument("--stage", choices=["pretrain", "sft", "context_8k", "wiki_sft"], required=True)
     p.add_argument("--model", choices=MODEL_CHOICES, default="quartz")
     p.add_argument("--datasets", default=DATASETS_PATH)
@@ -44,7 +79,9 @@ def get_args():
     p.add_argument("--micro-batch", type=int, default=None)
     p.add_argument("--grad-accum", type=int, default=None)
     p.add_argument("--batch-tokens", type=int, default=None)
-    p.add_argument("--lr", type=float, default=None)
+    p.add_argument("--lr", "--adamw-lr", type=float, default=None)
+    p.add_argument("--seq-schedule", help="token_offset:seq_len:micro_batch:grad_accum,...")
+    p.add_argument("--keep-checkpoints", type=int, default=1)
     p.add_argument("--min-lr-ratio", type=float, default=0.1)
     p.add_argument("--warmup", type=int, default=None)
     p.add_argument("--weight-decay", type=float, default=None)
@@ -54,14 +91,24 @@ def get_args():
     p.add_argument("--eval-every", type=int, default=None)
     p.add_argument("--eval-batches", type=int, default=20)
     p.add_argument("--save-every", type=int, default=500)
+    p.add_argument("--snapshot-steps", type=snapshot_steps, default=frozenset(),
+                   help="comma-separated positive steps for permanent snapshots")
+    p.add_argument("--snapshot-every", type=positive_int, help="also save a permanent snapshot every N steps")
+    p.add_argument("--snapshot-weights-only", action="store_true",
+                   help="omit optimizer and training state from permanent snapshots")
     p.add_argument("--log-every", type=int, default=10)
-    p.add_argument("--no-compile", action="store_true")
     p.add_argument("--grad-checkpoint", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--ram-cache-gb", type=float, default=None)
     p.add_argument("--prefetch", type=int, default=64)
     p.add_argument("--sync-save", action="store_true")
     p.add_argument("--seed", type=int, default=1337)
     args = p.parse_args()
+    if args.head_chunk < 1 or args.keep_checkpoints < 1 or args.prefetch < 0:
+        p.error("head-chunk and keep-checkpoints must be positive, prefetch must be nonnegative")
+    if args.optimizer == "muon" and args.compact_adam:
+        p.error("Muon is incompatible with --compact-adam")
+    if args.seq_schedule and args.stage != "pretrain":
+        p.error("--seq-schedule requires pretrain")
     args.model, args.model_name = resolve_model(args.model)
     user_set_budget = args.steps is not None or args.tokens > 0 or args.epochs is not None
     if args.stage == "pretrain" and args.model == "quartz":
@@ -368,7 +415,7 @@ class CompactAdamW:
 
 
 class BatchPrefetcher:
-    def __init__(self, data, batch_size, seq_len, rng, device, queue_size=64):
+    def __init__(self, data, batch_size, seq_len, rng, device, queue_size=64, overlap=False):
         self.data = data
         self.batch_size = batch_size
         self.seq_len = seq_len
@@ -377,10 +424,13 @@ class BatchPrefetcher:
         self.use_cuda = device.type == "cuda"
         self.queue_size = queue_size
         n_slots = max(1, queue_size)
-        self.x_pins = [torch.empty((batch_size, seq_len), dtype=torch.int64, pin_memory=self.use_cuda) for _ in range(n_slots)]
-        self.y_pins = [torch.empty((batch_size, seq_len), dtype=torch.int64, pin_memory=self.use_cuda) for _ in range(n_slots)]
-        self.x_np = [t.numpy() for t in self.x_pins]
-        self.y_np = [t.numpy() for t in self.y_pins]
+        self.buffers = [torch.empty((2, batch_size, seq_len), dtype=torch.int64, pin_memory=self.use_cuda) for _ in range(n_slots)]
+        self.x_np = [t[0].numpy() for t in self.buffers]
+        self.y_np = [t[1].numpy() for t in self.buffers]
+        self.consumed_state = rng.bit_generator.state
+        self.timer = None
+        self.stream = torch.cuda.Stream(device=device) if overlap and self.use_cuda else None
+        self.pending = None
         self.events = [torch.cuda.Event() if self.use_cuda else None for _ in range(n_slots)]
         self.error = None
         self.thread = None
@@ -405,33 +455,55 @@ class BatchPrefetcher:
                 if ev is not None:
                     ev.synchronize()
                 self.data.batch_into(self.batch_size, self.rng, self.x_np[idx], self.y_np[idx])
-                self.ready_q.put(idx)
+                self.ready_q.put((idx, self.rng.bit_generator.state))
         except Exception as e:
             self.error = e
             self.ready_q.put(None)
 
     def next(self):
+        if self.stream is None:
+            batch, self.consumed_state = self._fetch()
+            return batch.unbind()
+        current = torch.cuda.current_stream(self.device)
+        with torch.cuda.stream(self.stream):
+            if self.pending is None:
+                self.pending = self._fetch()
+            batch, self.consumed_state = self.pending
+            current.wait_stream(self.stream)
+            batch.record_stream(current)
+            self.pending = self._fetch()
+        return batch.unbind()
+
+    def _fetch(self):
         if self.thread is None:
             if self.use_cuda and self.events[0] is not None:
                 self.events[0].synchronize()
             self.data.batch_into(self.batch_size, self.rng, self.x_np[0], self.y_np[0])
-            x = self.x_pins[0].to(self.device, non_blocking=self.use_cuda)
-            y = self.y_pins[0].to(self.device, non_blocking=self.use_cuda)
+            state = self.rng.bit_generator.state
+            batch = self.transfer(0)
             if self.use_cuda:
                 self.events[0].record()
-            return x, y
-        idx = self.ready_q.get()
-        if idx is None:
+            return batch, state
+        item = self.ready_q.get()
+        if item is None:
             raise self.error
-        x = self.x_pins[idx].to(self.device, non_blocking=self.use_cuda)
-        y = self.y_pins[idx].to(self.device, non_blocking=self.use_cuda)
+        idx, state = item
+        batch = self.transfer(idx)
         ev = self.events[idx]
         if ev is not None:
             ev.record()
         self.free_q.put((idx, ev))
-        return x, y
+        return batch, state
+
+    def transfer(self, idx):
+        scope = self.timer.scope("transfer") if self.timer else contextlib.nullcontext()
+        with scope:
+            return self.buffers[idx].to(self.device, non_blocking=self.use_cuda, copy=True)
 
     def close(self):
+        if self.stream is not None:
+            self.stream.synchronize()
+            self.pending = None
         if self.thread is None:
             return
         self.stop.set()
@@ -448,7 +520,7 @@ class BatchPrefetcher:
             except queue.Empty:
                 pass
             self.free_q.put_nowait(None)
-        self.thread.join(timeout=5.0)
+        self.thread.join()
         self.thread = None
 
 
@@ -476,6 +548,8 @@ def _build_payload(model, optimizer, step, total_steps, args, best_val=None, sna
     return {
         "model": model_state,
         "optimizer": opt_state,
+        "optimizer_name": getattr(args, "optimizer", "adamw"),
+        "training": getattr(args, "training_state", None),
         "config": model.cfg.to_dict(),
         "model_name": args.model_name,
         "step": step,
@@ -486,10 +560,89 @@ def _build_payload(model, optimizer, step, total_steps, args, best_val=None, sna
     }
 
 
-def save(path, model, optimizer, step, total_steps, args, best_val=None):
+def write_checkpoint(path, payload, keep=1):
     tmp = path + ".tmp"
-    torch.save(_build_payload(model, optimizer, step, total_steps, args, best_val=best_val), tmp)
-    os.replace(tmp, path)
+    try:
+        torch.save(payload, tmp)
+        if keep > 1 and os.path.basename(path) == "ckpt.pt":
+            for i in range(keep - 1, 0, -1):
+                old = path if i == 1 else f"{path}.{i - 1}"
+                if os.path.exists(old):
+                    os.link(old, tmp + ".prev")
+                    os.replace(tmp + ".prev", f"{path}.{i}")
+        os.replace(tmp, path)
+        if os.path.basename(path) == "ckpt.pt":
+            directory = os.path.dirname(path) or "."
+            for old in os.listdir(directory):
+                if old.startswith("ckpt.pt.") and old[8:].isdigit() and int(old[8:]) >= keep:
+                    os.unlink(os.path.join(directory, old))
+    finally:
+        for pending in (tmp, tmp + ".prev"):
+            if os.path.exists(pending):
+                os.unlink(pending)
+
+
+def snapshot_path(args, step, total_steps):
+    if step == total_steps or step in args.snapshot_steps or (
+        args.snapshot_every and step % args.snapshot_every == 0
+    ):
+        return os.path.join(args.out_dir, "snapshots", f"step_{step:08d}.pt")
+    return None
+
+
+def publish_snapshot(path, payload, source=None):
+    """Publish a complete file without replacing an earlier snapshot."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    if os.path.lexists(path):
+        return
+    unsupported = (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.EMLINK, errno.ENOSYS)
+    if source is not None:
+        try:
+            os.link(source, path)
+            return
+        except FileExistsError:
+            return
+        except OSError as exc:
+            if exc.errno not in unsupported:
+                raise
+    with tempfile.NamedTemporaryFile(dir=directory, prefix=".snapshot-", delete=False) as tmp:
+        try:
+            if source is None:
+                torch.save(payload, tmp)
+            else:
+                with open(source, "rb") as src:
+                    shutil.copyfileobj(src, tmp)
+            tmp.close()
+            try:
+                os.link(tmp.name, path)
+            except FileExistsError:
+                return
+            except OSError as exc:
+                if exc.errno not in unsupported:
+                    raise
+                # Filesystems without hard links use the trainer's single-writer guarantee.
+                if not os.path.lexists(path):
+                    os.replace(tmp.name, path)
+        finally:
+            if os.path.exists(tmp.name):
+                os.unlink(tmp.name)
+
+
+def write_outputs(path, payload, keep, archive, weights_only):
+    if path is not None:
+        write_checkpoint(path, payload, keep)
+    if archive is not None:
+        if weights_only:
+            keys = ("model", "config", "model_name", "stage", "step")
+            publish_snapshot(archive, {key: payload[key] for key in keys})
+        else:
+            publish_snapshot(archive, payload, source=path)
+
+
+def save(path, model, optimizer, step, total_steps, args, best_val=None):
+    payload = _build_payload(model, optimizer, step, total_steps, args, best_val=best_val)
+    write_checkpoint(path, payload, getattr(args, "keep_checkpoints", 1))
 
 
 class AsyncSaver:
@@ -506,31 +659,40 @@ class AsyncSaver:
             err, self.error = self.error, None
             raise err
 
-    def save_async(self, path, model, optimizer, step, total_steps, args, best_val=None, on_done=None):
+    def save_async(self, path, model, optimizer, step, total_steps, args, best_val=None, on_done=None,
+                   *, archive=None):
         self.wait()
-        if not self.enabled:
-            save(path, model, optimizer, step, total_steps, args, best_val=best_val)
+        if path is None and archive is None:
+            return
+        weights_only = getattr(args, "snapshot_weights_only", False)
+        if path is None and weights_only:
+            optimizer = None
+        payload = _build_payload(model, optimizer, step, total_steps, args, best_val=best_val,
+                                 snapshot=self.enabled)
+
+        def write():
+            write_outputs(path, payload, getattr(args, "keep_checkpoints", 1), archive, weights_only)
             if on_done is not None:
                 on_done()
+
+        if not self.enabled:
+            write()
             return
-        payload = _build_payload(model, optimizer, step, total_steps, args, best_val=best_val, snapshot=True)
 
         def _write():
             try:
-                tmp = path + ".tmp"
-                torch.save(payload, tmp)
-                os.replace(tmp, path)
-                if on_done is not None:
-                    on_done()
+                write()
             except Exception as e:
                 self.error = e
 
         self.thread = threading.Thread(target=_write, daemon=False)
         self.thread.start()
 
-    def save_sync(self, path, model, optimizer, step, total_steps, args, best_val=None):
+    def save_sync(self, path, model, optimizer, step, total_steps, args, best_val=None, *, archive=None):
         self.wait()
-        save(path, model, optimizer, step, total_steps, args, best_val=best_val)
+        payload = _build_payload(model, optimizer, step, total_steps, args, best_val=best_val)
+        write_outputs(path, payload, getattr(args, "keep_checkpoints", 1), archive,
+                      getattr(args, "snapshot_weights_only", False))
 
 
 def load_pretrain_data(data_dir, mix, seq_len, log):
@@ -593,6 +755,32 @@ def lr_at(step, total, args):
     return min_lr + 0.5 * (args.lr - min_lr) * (1 + math.cos(math.pi * progress))
 
 
+def capture_state(args, tokens, prefetcher, data, device):
+    state = {
+        "tokens": tokens, "rng": torch.get_rng_state(),
+        "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+        "schedule": args.seq_schedule, "budget": args.token_budget,
+        "lr": args.lr, "min_lr_ratio": args.min_lr_ratio, "warmup": args.warmup,
+        "muon_lr": args.muon_lr,
+    }
+    if prefetcher is not None:
+        state["sampler"] = prefetcher.consumed_state
+    else:
+        state.update(sampler=data.rng.bit_generator.state, order=data.order.tolist(), pos=data.pos)
+    return state
+
+
+def restore_state(state, data, rng, device):
+    torch.set_rng_state(state["rng"])
+    if device.type == "cuda" and state["cuda_rng"] is not None:
+        torch.cuda.set_rng_state(state["cuda_rng"], device)
+    if "order" in state:
+        data.order = np.asarray(state["order"], dtype=np.int64)
+        data.pos = state["pos"]
+        rng = data.rng
+    rng.bit_generator.state = state["sampler"]
+
+
 @torch.no_grad()
 def evaluate_varlen(model, data, n_eval, device):
     model.eval()
@@ -607,12 +795,13 @@ def evaluate_varlen(model, data, n_eval, device):
         x, y, _ = item
         x = x.to(device, non_blocking=use_cuda)
         y = y.to(device, non_blocking=use_cuda)
+        nv = int((item[1] != -100).sum())
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_cuda):
-            ls, nv = model.forward_loss_sum(x, y)
-        loss_sum += float(ls.item())
+            ls, nv = model.forward_loss_sum(x, y, valid=nv)
+        loss_sum += ls
         sup_total += nv
     model.train()
-    return loss_sum / max(1, sup_total)
+    return float(loss_sum) / max(1, sup_total)
 
 
 @torch.no_grad()
@@ -670,25 +859,30 @@ def train_step_varlen(model, train_data, args, device, world_size, ddp):
     target_toks = max(1, args.batch_tokens // world_size)
     while step_toks < target_toks:
         x, y, real_L = train_data.next_item()
+        nv = int((y != -100).sum())
+        if nv == 0:
+            step_toks += real_L
+            continue
         x = x.to(device, non_blocking=use_cuda)
         y = y.to(device, non_blocking=use_cuda)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_cuda):
-            ls, nv = model.forward_loss_sum(x, y)
-        if nv > 0:
-            (ls / scale_ref).backward()
-            step_ls += float(ls.item())
-            step_sup += nv
+            ls, nv = model.forward_loss_sum(x, y, head_chunk=min(512, model.head_chunk or 512), valid=nv)
+        (ls / scale_ref).backward()
+        step_ls += ls.detach()
+        step_sup += nv
         step_toks += real_L
     if ddp:
-        stats_t = torch.tensor([step_ls, float(step_sup), float(step_toks)], device=device, dtype=torch.float64)
+        stats_t = torch.tensor([0, step_sup, step_toks], device=device, dtype=torch.float64)
+        stats_t[0] = step_ls
         dist.all_reduce(stats_t, op=dist.ReduceOp.SUM)
-        global_ls, global_sup, global_toks = float(stats_t[0]), float(stats_t[1]), int(stats_t[2])
+        global_ls, global_sup, global_toks = stats_t.tolist()
+        global_toks = int(global_toks)
         for p in model.parameters():
             if p.grad is None:
                 p.grad = torch.zeros_like(p)
             dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
     else:
-        global_ls, global_sup, global_toks = step_ls, float(step_sup), step_toks
+        global_ls, global_sup, global_toks = float(step_ls), float(step_sup), step_toks
     if global_sup > 0.0:
         corr = scale_ref / global_sup
         for p in model.parameters():
@@ -697,21 +891,63 @@ def train_step_varlen(model, train_data, args, device, world_size, ddp):
     return global_ls / max(1.0, global_sup), global_toks
 
 
-def train_step_packed(run_model, ddp_model, prefetcher, args, device):
+def train_step_packed(run_model, ddp_model, prefetcher, args, device, timer=None):
     use_cuda = device.type == "cuda"
+    scope = timer.scope if timer is not None else lambda name: contextlib.nullcontext()
     loss_sum = torch.zeros((), device=device, dtype=torch.float32)
     for micro_idx in range(args.grad_accum):
-        x, y = prefetcher.next()
+        with scope("batch"):
+            x, y = prefetcher.next()
         sync_ctx = ddp_model.no_sync() if ddp_model is not None and micro_idx < args.grad_accum - 1 else contextlib.nullcontext()
         with sync_ctx:
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_cuda):
+            with scope("forward"), torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_cuda):
                 loss = run_model(x, y) / args.grad_accum
-            loss.backward()
-        loss_sum += loss.detach()
+            with scope("backward"):
+                loss.backward()
+        with scope("accumulate"):
+            loss_sum += loss.detach()
     return loss_sum
 
 
+def packed_step_with_fallback(model, run_model, ddp_model, prefetcher, args, device, log):
+    eager = run_model is model and model.liger is None and model.fused_ce is None
+    if device.type != "cuda" or (eager and args.attention == "auto" and args.loss_backend == "chunked"):
+        return train_step_packed(run_model, ddp_model, prefetcher, args, device), run_model
+    # Keep the same samples if lazy compilation or an optional kernel fails during backward.
+    batches = [prefetcher.next() for _ in range(args.grad_accum)]
+    rng = torch.cuda.get_rng_state(device) if model.cfg.dropout else None
+    try:
+        with attention_backend(args.attention):
+            return train_step_packed(run_model, ddp_model, BatchReplay(batches), args, device), run_model
+    except Exception as exc:
+        if ddp_model is not None:
+            raise
+        log(f"Retrying the same step with eager PyTorch: {type(exc).__name__}: {exc}")
+        oom = isinstance(exc, torch.cuda.OutOfMemoryError)
+    model.zero_grad(set_to_none=True)
+    run_model = model
+    args.no_compile = True
+    args.attention = "auto"
+    args.fused_blocks = args.repeat_kv = False
+    args.loss_backend = "chunked"
+    configure(model, args, device)
+    if oom:
+        model.grad_checkpoint = True
+        model.head_chunk = min(512, model.head_chunk)
+    if rng is not None:
+        torch.cuda.set_rng_state(rng, device)
+    torch.cuda.empty_cache()
+    return train_step_packed(model, None, BatchReplay(batches), args, device), model
+
+
+class BatchReplay:
+    def __init__(self, batches):
+        self.next = iter(batches).__next__
+
+
 def build_model_and_optimizer(cfg, args, device, resume, init):
+    if args.compact_adam and args.optimizer == "muon":
+        raise ValueError("Muon requires FP32 weights and --no-compact-adam")
     if args.compact_adam and device.type == "cuda":
         model = PRoXAI(cfg).to(device=device, dtype=torch.bfloat16)
         cos, sin = rope_tables(cfg.max_seq_len, cfg.dim // cfg.n_heads, cfg.rope_theta)
@@ -720,16 +956,21 @@ def build_model_and_optimizer(cfg, args, device, resume, init):
     else:
         model = PRoXAI(cfg).to(device=device)
     model.grad_checkpoint = args.grad_checkpoint
+    configure(model, args, device)
     if resume is not None:
         model.load_state_dict(resume["model"])
     elif init is not None:
         model.load_state_dict(init["model"])
     if args.compact_adam:
         optimizer = CompactAdamW(model, lr=args.lr, betas=(0.9, 0.95), weight_decay=args.weight_decay)
+    elif args.optimizer == "muon":
+        optimizer = MuonAdamW(model, args, device.type)
     else:
         optimizer = model.configure_optimizer(args.lr, args.weight_decay, (0.9, 0.95), device.type)
-    if resume is not None:
+    if resume is not None and resume.get("optimizer_name", "adamw") == args.optimizer:
         optimizer.load_state_dict(resume["optimizer"])
+    elif resume is not None:
+        print("Optimizer changed: keeping weights and schedule, initializing fresh optimizer states")
     return model, optimizer
 
 
@@ -768,10 +1009,28 @@ def main():
 
     vram_gib = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3) if device.type == "cuda" else 0.0
     args.varlen = False if args.stage == "pretrain" else (detect_varlen_sft(args.data_dir) if args.varlen is None else args.varlen)
-    if resume is not None and "compact_adam" in resume:
+    state = resume.get("training") if resume is not None else None
+    if state:
+        if args.seq_schedule and args.seq_schedule != state["schedule"]:
+            raise ValueError("sequence schedule differs from checkpoint")
+        args.seq_schedule = state["schedule"]
+        if resume.get("optimizer_name", "adamw") == args.optimizer:
+            for key in ("lr", "warmup", "min_lr_ratio", "muon_lr"):
+                setattr(args, key, state[key])
+    schedule = SequenceSchedule(args.seq_schedule, world_size) if args.seq_schedule else None
+    if schedule:
+        if args.stage != "pretrain" or (resume is not None and not state):
+            raise ValueError("sequence schedule requires fresh pretraining or a scheduled checkpoint")
+        cfg.max_seq_len = max(stage[1] for stage in schedule.stages)
+    if args.optimizer == "muon" and args.compact_adam is None:
+        args.compact_adam = False
+    if args.varlen and args.loss_backend in ("liger", "cce"):
+        print("Variable-length SFT: using chunked CE for dynamic masks")
+        args.loss_backend = "chunked"
+    if resume is not None and "compact_adam" in resume and args.optimizer != "muon":
         args.compact_adam = bool(resume["compact_adam"])
     elif args.compact_adam is None:
-        args.compact_adam = device.type == "cuda" and cfg.dim >= 1024 and cfg.max_seq_len >= 4096 and vram_gib <= 12.5
+        args.compact_adam = False
     if args.grad_checkpoint is None:
         args.grad_checkpoint = cfg.dim >= 1024
     if args.micro_batch is None:
@@ -813,32 +1072,52 @@ def main():
     optimizer = None
     step = start_step
     total_steps = 0
+    updating = True
     saver = AsyncSaver(enabled=not args.sync_save)
     try:
         for msg in pending_logs:
             log(msg)
         model, optimizer = build_model_and_optimizer(cfg, args, device, resume, init)
         tokens_per_step = args.batch_tokens if args.varlen else args.micro_batch * args.grad_accum * world_size * cfg.max_seq_len
+        tokens = state["tokens"] if state else start_step * tokens_per_step
+        length = cfg.max_seq_len
+        if schedule:
+            length = schedule.apply(args, train_data, tokens)
+            tokens_per_step = schedule.size(schedule.at(tokens))
+            for source in val_data.values():
+                source.seq_len = length
+        args.token_budget = state["budget"] if state else None
         if resume is not None:
             total_steps = int(resume["total_steps"])
             del resume
         else:
             planned = args.tokens or len(train_data) * args.epochs
             total_steps = args.steps if args.steps > 0 else max(1, math.ceil(planned / tokens_per_step))
+            if schedule:
+                if args.steps:
+                    raise ValueError("--seq-schedule uses a token budget, omit --steps")
+                args.token_budget = math.ceil(planned)
+                total_steps = schedule.steps(args.token_budget)
         del init
 
         ddp_model = DDP(model, device_ids=[local_rank] if device.type == "cuda" else None) if (ddp and not args.varlen) else None
         train_model = ddp_model if ddp_model is not None else model
-        run_model = torch.compile(train_model) if (not args.no_compile and device.type == "cuda" and not args.varlen) else train_model
+        run_model = compile_model(train_model, args, device)
         rng = np.random.default_rng(args.seed + start_step * 1000 + rank if world_size > 1 else args.seed + start_step)
+        if state and not ddp:
+            restore_state(state, train_data, rng, device)
 
         mb_desc = f"varlen(~{args.batch_tokens})" if args.varlen else (f"{args.micro_batch}x{args.grad_accum}" + (f"x{world_size}" if world_size > 1 else ""))
-        log(f"stage={args.stage} params={model.num_params() / 1e6:.1f}M seq={cfg.max_seq_len} theta={cfg.rope_theta:g} "
+        log(f"stage={args.stage} params={model.num_params() / 1e6:.1f}M seq={length} theta={cfg.rope_theta:g} "
             f"grad_ckpt={args.grad_checkpoint} compact_adam={args.compact_adam} data={args.data_dir} "
             f"micro_batch={mb_desc} tokens/step={tokens_per_step:,} "
-            f"steps={start_step}->{total_steps} planned_tokens={total_steps * tokens_per_step / 1e9:.2f}B lr={args.lr}")
+            f"steps={start_step}->{total_steps} planned_tokens={(args.token_budget or total_steps * tokens_per_step) / 1e9:.2f}B lr={args.lr}")
+        log(f"optimizer={args.optimizer} loss={args.loss_backend} attention={args.attention} "
+            f"compile={args.compile_mode if run_model is not train_model else 'eager'}")
         if args.stage == "pretrain":
             log(f"mix: {train_data.describe()}")
+        if start_step and not state:
+            log("Legacy checkpoint: sampler state unavailable, using the original step-based seed")
         if start_step >= total_steps:
             log("nothing to do: training already finished (use --restart to train again)")
             return
@@ -858,9 +1137,11 @@ def main():
         train_data.cache_in_ram(budget_bytes, log)
 
         use_cuda = device.type == "cuda"
-        prefetcher = None if args.varlen else BatchPrefetcher(train_data, args.micro_batch, cfg.max_seq_len, rng, device, queue_size=args.prefetch)
+        prefetcher = None if args.varlen else BatchPrefetcher(
+            train_data, args.micro_batch, length, rng, device, args.prefetch, args.overlap
+        )
         eval_bufs = None
-        if is_master and not args.varlen:
+        if is_master and not args.varlen and not schedule:
             eval_x = torch.empty((args.micro_batch, cfg.max_seq_len), dtype=torch.int64, pin_memory=use_cuda)
             eval_y = torch.empty((args.micro_batch, cfg.max_seq_len), dtype=torch.int64, pin_memory=use_cuda)
             eval_bufs = (eval_x, eval_y, eval_x.numpy(), eval_y.numpy())
@@ -871,20 +1152,37 @@ def main():
         speed = None
         avg_step_tokens = float(tokens_per_step)
         while step < total_steps:
+            if schedule and tokens == schedule.at(tokens)[0] and step > start_step:
+                prefetcher.close()
+                rng.bit_generator.state = prefetcher.consumed_state
+                length = schedule.apply(args, train_data, tokens)
+                tokens_per_step = schedule.size(schedule.at(tokens))
+                for source in val_data.values():
+                    source.seq_len = length
+                prefetcher = BatchPrefetcher(train_data, args.micro_batch, length, rng, device, args.prefetch, args.overlap)
+                log(f"tokens={tokens} seq={length} micro_batch={args.micro_batch}x{args.grad_accum}")
             lr = lr_at(step, total_steps, args)
-            for g in optimizer.param_groups:
-                g["lr"] = lr
+            if schedule and step >= args.warmup:
+                warmup_tokens = schedule.size(schedule.stages[0]) * args.warmup
+                progress = (tokens - warmup_tokens) / max(1, args.token_budget - warmup_tokens)
+                lr = args.lr * (args.min_lr_ratio + 0.5 * (1 - args.min_lr_ratio) * (1 + math.cos(math.pi * progress)))
+            set_lr(optimizer, args, lr)
+            updating = True
             if args.varlen:
                 loss_val, step_tokens_actual = train_step_varlen(model, train_data, args, device, world_size, ddp)
                 loss_tensor = None
             else:
-                loss_tensor = train_step_packed(run_model, ddp_model, prefetcher, args, device)
+                loss_tensor, run_model = packed_step_with_fallback(
+                    model, run_model, ddp_model, prefetcher, args, device, log
+                )
                 loss_val = None
                 step_tokens_actual = tokens_per_step
-            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, foreach=True)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             step += 1
+            tokens += step_tokens_actual
+            updating = False
             tokens_since += step_tokens_actual
             avg_step_tokens = 0.9 * avg_step_tokens + 0.1 * step_tokens_actual
 
@@ -924,20 +1222,31 @@ def main():
                 t_last = time.time()
                 tokens_since = 0
 
-            if step % args.save_every == 0 and step < total_steps:
-                if is_master:
+            if is_master and step < total_steps:
+                rolling = step % args.save_every == 0
+                archive = snapshot_path(args, step, total_steps)
+                if archive and os.path.lexists(archive):
+                    archive = None
+                if rolling or archive:
                     saved_step = step
+                    args.training_state = capture_state(args, tokens, prefetcher, train_data, device)
                     cur_best = best_val if math.isfinite(best_val) else None
+                    saved_paths = ", ".join(p for p in (ckpt_path if rolling else None, archive) if p)
                     saver.save_async(
-                        ckpt_path, model, optimizer, saved_step, total_steps, args, best_val=cur_best,
-                        on_done=lambda s=saved_step: log(f"checkpoint saved (step {s}): {ckpt_path}"),
+                        ckpt_path if rolling else None, model, optimizer, saved_step, total_steps, args,
+                        best_val=cur_best, archive=archive,
+                        on_done=lambda s=saved_step, paths=saved_paths: log(f"checkpoint saved (step {s}): {paths}"),
                     )
                     t_last = time.time()
                     tokens_since = 0
 
         if is_master:
+            args.training_state = capture_state(args, tokens, prefetcher, train_data, device)
             cur_best = best_val if math.isfinite(best_val) else None
-            saver.save_sync(ckpt_path, model, optimizer, step, total_steps, args, best_val=cur_best)
+            archive = snapshot_path(args, step, total_steps)
+            saver.save_sync(ckpt_path, model, optimizer, step, total_steps, args, best_val=cur_best,
+                            archive=archive)
+            log(f"final snapshot (step {step}): {archive}")
             if keep_best and os.path.exists(best_path):
                 tmp_final = final_path + ".tmp"
                 shutil.copy2(best_path, tmp_final)
@@ -949,10 +1258,13 @@ def main():
         if ddp:
             dist.barrier()
     except KeyboardInterrupt:
-        if is_master and model is not None and total_steps > 0:
+        if is_master and model is not None and total_steps > 0 and not updating:
+            args.training_state = capture_state(args, tokens, prefetcher, train_data, device)
             cur_best = best_val if math.isfinite(best_val) else None
             saver.save_sync(ckpt_path, model, optimizer, step, total_steps, args, best_val=cur_best)
             log(f"interrupted at step {step}, checkpoint saved: {ckpt_path}. Run the same command to resume.")
+        elif is_master:
+            log("Interrupted during an update. Resume from the last completed checkpoint.")
         sys.exit(130)
     finally:
         if prefetcher is not None:

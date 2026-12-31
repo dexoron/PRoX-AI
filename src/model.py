@@ -44,6 +44,15 @@ PRESETS = {
         "max_seq_len": 512,
         "rope_theta": 10000.0,
     },
+    "ferrum": {
+        "dim": 512,
+        "n_layers": 16,
+        "n_heads": 8,
+        "n_kv_heads": 4,
+        "hidden_dim": 1536,
+        "max_seq_len": 4096,
+        "rope_theta": 50000.0,
+    },
 }
 
 
@@ -60,16 +69,25 @@ def apply_rope(x, cos, sin):
 
 
 class RMSNorm(nn.Module):
+    liger = None
+
     def __init__(self, dim, eps):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x):
+        if self.liger is not None and x.is_cuda:
+            return self.liger.LigerRMSNormFunction.apply(
+                x, self.weight, self.eps, 0.0, "llama", False, None
+            )
         return F.rms_norm(x, (x.size(-1),), self.weight, self.eps)
 
 
 class Attention(nn.Module):
+    liger = None
+    repeat_kv = False
+
     def __init__(self, cfg):
         super().__init__()
         self.n_heads = cfg.n_heads
@@ -87,8 +105,11 @@ class Attention(nn.Module):
         q = self.wq(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.wk(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.wv(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
-        q = apply_rope(q, cos, sin)
-        k = apply_rope(k, cos, sin)
+        if self.liger is not None and q.is_cuda:
+            q, k = self.liger.LigerRopeFunction.apply(q, k, cos[None], sin[None])
+        else:
+            q = apply_rope(q, cos, sin)
+            k = apply_rope(k, cos, sin)
         has_cache = cache is not None and cache[0] is not None
         if has_cache and T > 1:
             raise ValueError(
@@ -99,18 +120,24 @@ class Attention(nn.Module):
                 k = torch.cat([cache[0], k], dim=2)
                 v = torch.cat([cache[1], v], dim=2)
             cache[0], cache[1] = k, v
+        if self.repeat_kv and self.enable_gqa:
+            repeats = self.n_heads // self.n_kv_heads
+            k = k.repeat_interleave(repeats, dim=1)
+            v = v.repeat_interleave(repeats, dim=1)
         y = F.scaled_dot_product_attention(
             q,
             k,
             v,
             is_causal=T > 1,
             dropout_p=self.dropout if self.training else 0.0,
-            enable_gqa=self.enable_gqa,
+            enable_gqa=self.enable_gqa and not self.repeat_kv,
         )
         return self.wo(y.transpose(1, 2).reshape(B, T, -1))
 
 
 class FeedForward(nn.Module):
+    liger = None
+
     def __init__(self, cfg):
         super().__init__()
         self.w1 = nn.Linear(cfg.dim, cfg.hidden_dim, bias=False)
@@ -118,6 +145,8 @@ class FeedForward(nn.Module):
         self.w2 = nn.Linear(cfg.hidden_dim, cfg.dim, bias=False)
 
     def forward(self, x):
+        if self.liger is not None and x.is_cuda:
+            return self.w2(self.liger.LigerSiLUMulFunction.apply(self.w1(x), self.w3(x)))
         return self.w2(F.silu(self.w1(x)) * self.w3(x))
 
 
@@ -135,10 +164,15 @@ class Block(nn.Module):
 
 
 class PRoXAI(nn.Module):
+    profile_timer = None
+
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
         self.grad_checkpoint = False
+        self.head_chunk = 1024
+        self.pretrain = False
+        self.fused_ce = None
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.dim)
         self.layers = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layers)])
         self.norm = RMSNorm(cfg.dim, cfg.norm_eps)
@@ -172,12 +206,19 @@ class PRoXAI(nn.Module):
         return self.norm(x)
 
     def _chunk_ce(self, xc, tc):
-        return F.cross_entropy(
-            self.lm_head(xc).float(), tc, ignore_index=-100, reduction="sum"
-        )
+        logits = self.lm_head(xc)
+        if self.profile_timer is not None:
+            with self.profile_timer.scope("cross_entropy"):
+                return F.cross_entropy(logits.float(), tc, ignore_index=-100, reduction="sum")
+        return F.cross_entropy(logits.float(), tc, ignore_index=-100, reduction="sum")
 
     def _loss_sum_chunked(self, x_flat, t_flat, chunk_size):
-        if x_flat.size(0) <= chunk_size:
+        if self.fused_ce is not None and x_flat.is_cuda:
+            if self.profile_timer is not None:
+                with self.profile_timer.scope("fused_projection_ce"):
+                    return self.fused_ce(self.lm_head.weight, x_flat, t_flat)
+            return self.fused_ce(self.lm_head.weight, x_flat, t_flat)
+        if not chunk_size or x_flat.size(0) <= chunk_size:
             return self._chunk_ce(x_flat, t_flat)
         loss_sum = x_flat.new_zeros((), dtype=torch.float32)
         for s in range(0, x_flat.size(0), chunk_size):
@@ -191,11 +232,12 @@ class PRoXAI(nn.Module):
                 loss_sum = loss_sum + self._chunk_ce(xc, tc)
         return loss_sum
 
-    def forward_loss_sum(self, idx, targets, head_chunk=512):
+    def forward_loss_sum(self, idx, targets, head_chunk=512, valid=None):
         x = self._encode_hidden(idx, targets=targets)
         x_flat = x.reshape(-1, x.size(-1))
         t_flat = targets.reshape(-1)
-        valid = int((t_flat != -100).sum().item())
+        if valid is None:
+            valid = int((t_flat != -100).sum().item())
         return self._loss_sum_chunked(x_flat, t_flat, head_chunk), valid
 
     def forward(self, idx, targets=None, cache=None, start_pos=0):
@@ -204,7 +246,9 @@ class PRoXAI(nn.Module):
             return self.lm_head(x[:, -1, :])
         x_flat = x.reshape(-1, x.size(-1))
         t_flat = targets.reshape(-1)
-        loss_sum = self._loss_sum_chunked(x_flat, t_flat, 1024)
+        loss_sum = self._loss_sum_chunked(x_flat, t_flat, self.head_chunk)
+        if self.pretrain:
+            return loss_sum / t_flat.numel()
         return loss_sum / (t_flat != -100).sum().clamp(min=1)
 
     def configure_optimizer(self, lr, weight_decay, betas, device_type):
